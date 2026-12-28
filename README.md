@@ -12,6 +12,11 @@ solutions of courses and textbooks. Thanks to their authors, whose work this is 
 | `pylaserpulse` | [pyLaserPulse](https://github.com/jsfeehan/pyLaserPulse) | pulsed fibre lasers and amplifiers |
 | `laserbeamsize`, `pygrin`, `pyraytrace`, `pyspeckle` | [Scott Prahl's projects](https://github.com/scottprahl) | beam size, gradient-index rods, paraxial rays, speckle |
 
+The ports have no window. One of the originals has: the plot gallery of pyLaserPulse, by James Feehan. Here it is, drawn by its own code (commit
+9397bef) with its own example, `nonlinear_Yb_fibre_amplifier.py`; a click on a plot opens it apart.
+
+![The plot gallery of pyLaserPulse: an ytterbium fibre amplifier](docs/screenshots/pylaserpulse-gallery.png)
+
 - `compat/` follows the original as closely as we could.
 - `corrected/` holds proposals. On most cases the originals and the exact solutions agree. Where our results differ, and we are unsure whether we
   read the method or a convention as its author meant it, a named alternative can be tried while a `with` block runs:

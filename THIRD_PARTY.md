@@ -15,6 +15,8 @@ License, version 3, which three of them require. The MIT notices are kept in `li
 | `compat/pyraytrace` | pyraytrace | 2018 Scott Prahl | MIT, `licences/pyraytrace.txt` |
 | `compat/pyspeckle` | pyspeckle | 2018-2026 Scott Prahl | MIT, `licences/pyspeckle.txt` |
 
+The picture `docs/screenshots/pylaserpulse-gallery.png` shows the window of pyLaserPulse itself (commit 9397bef of its repository), not of a port.
+
 `compat/cornell/chirp.py` also follows `nmsmax`, of the Octave package `optim` (GPL-3.0).
 
 `corrected/` holds proposed modifications of the ports; each has a name and says what it changes. Modified on 26 December 2026.
