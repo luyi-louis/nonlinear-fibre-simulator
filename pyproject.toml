@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fibre-optics-simulator"
+version = "0.0.0"
+description = "Auditable, source-faithful fibre-optics simulator under construction"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "GPL-3.0-only" }
+dependencies = [
+    "numpy>=1.26,<3",
+    "scipy>=1.11,<2",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+

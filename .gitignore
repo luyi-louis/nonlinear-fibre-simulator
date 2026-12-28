@@ -1,0 +1,14 @@
+private/
+sandbox-disposable/
+results/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+
+# author reviews: the archives and the LaTeX source are rebuilt by docs/authors/_build/build_review.py SLUG --zip
+docs/authors/*/*.zip
+docs/authors/*/slides.tex

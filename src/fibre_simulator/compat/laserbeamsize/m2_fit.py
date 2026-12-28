@@ -1,0 +1,526 @@
+"""Faithful bounded port of the MIT ``laserbeamsize.m2_fit`` fitting API.
+
+``M2_report`` and its text helpers remain intentionally deferred.
+"""
+
+import warnings
+import numpy as np
+import numpy.typing as npt
+import scipy.optimize  # type: ignore[import-untyped]
+
+from .gaussian import artificial_to_original, beam_parameter_product
+
+
+__all__ = (
+    "M2_fit",
+    "M2_report",
+)
+
+
+def _beam_fit_fn_1(
+    z: npt.NDArray[np.floating], d0: float, z0: float, Theta: float
+) -> npt.NDArray[np.floating]:
+    """Return the source model with ``d0``, ``z0`` and ``Theta`` free."""
+    return np.sqrt(d0**2 + (Theta * (z - z0)) ** 2)
+
+
+def _beam_fit_fn_2(
+    z: npt.NDArray[np.floating], d0: float, Theta: float
+) -> npt.NDArray[np.floating]:
+    """Return the source model with the waist location fixed at zero."""
+    return np.sqrt(d0**2 + (Theta * z) ** 2)
+
+
+def _beam_fit_fn_3(
+    z: npt.NDArray[np.floating], z0: float, Theta: float
+) -> npt.NDArray[np.floating]:
+    """Return the source model after removing a fixed waist diameter."""
+    return np.abs(Theta * (z - z0))
+
+
+def _beam_fit_fn_4(
+    z: npt.NDArray[np.floating], Theta: float
+) -> npt.NDArray[np.floating]:
+    """Return the source model with both waist parameters fixed at zero."""
+    return np.abs(Theta * z)
+
+
+def basic_beam_fit(
+    z: npt.NDArray[np.floating],
+    d: npt.NDArray[np.floating],
+    lambda0: float,
+    z0: float | None = None,
+    d0: float | None = None,
+) -> tuple[npt.NDArray[np.floating], npt.NDArray[np.floating]]:
+    """Return the native hyperbolic fit and propagated standard deviations."""
+    if lambda0 <= 0:
+        raise ValueError("lambda0 must be positive")
+    if d0 is not None and d0 < 0:
+        raise ValueError("d0 must be nonnegative")
+
+    i = np.argmin(d)
+    d0_guess = d[i]
+    z0_guess = z[i]
+    parameter_covariance = np.zeros((3, 3))
+    fit_options = {
+        "x_scale": "jac",
+        "ftol": 1e-12,
+        "xtol": 1e-12,
+        "gtol": 1e-12,
+    }
+
+    if z0 is None:
+        if d0 is None:
+            i = np.argmax(abs(z - z0_guess))
+            theta_guess = abs(d[i] / (z[i] - z0_guess))
+            p0 = [d0_guess, z0_guess, theta_guess]
+            bounds = ([0, -np.inf, 0], [np.inf, np.inf, np.inf])
+            nlfit, nlpcov = scipy.optimize.curve_fit(
+                _beam_fit_fn_1,
+                z,
+                d,
+                p0=p0,
+                bounds=bounds,
+                **fit_options,
+            )[:2]
+            d0, z0, Theta = nlfit
+            parameter_covariance = nlpcov
+        else:
+            i = np.argmax(abs(z - z0_guess))
+            theta_guess = abs(d[i] / (z[i] - z0_guess))
+            p0 = [z0_guess, theta_guess]
+            dd = np.sqrt(np.maximum(d**2 - d0**2, 0))
+            bounds = ([-np.inf, 0], [np.inf, np.inf])
+            nlfit, nlpcov = scipy.optimize.curve_fit(
+                _beam_fit_fn_3,
+                z,
+                dd,
+                p0=p0,
+                bounds=bounds,
+                **fit_options,
+            )[:2]
+            z0, Theta = nlfit
+            parameter_covariance[np.ix_([1, 2], [1, 2])] = nlpcov
+    else:
+        i = np.argmax(abs(z - z0))
+        theta_guess = abs(d[i] / (z[i] - z0))
+        if d0 is None:
+            p0 = [d0_guess, theta_guess]
+            bounds = ([0, 0], [np.inf, np.inf])
+            nlfit, nlpcov = scipy.optimize.curve_fit(
+                _beam_fit_fn_2,
+                z - z0,
+                d,
+                p0=p0,
+                bounds=bounds,
+                **fit_options,
+            )[:2]
+            d0, Theta = nlfit
+            parameter_covariance[np.ix_([0, 2], [0, 2])] = nlpcov
+        else:
+            p0 = [theta_guess]
+            dd = np.sqrt(np.maximum(d**2 - d0**2, 0))
+            nlfit, nlpcov = scipy.optimize.curve_fit(
+                _beam_fit_fn_4,
+                z - z0,
+                dd,
+                p0=p0,
+                bounds=(0, np.inf),
+                **fit_options,
+            )[:2]
+            Theta = nlfit[0]
+            parameter_covariance[2, 2] = nlpcov[0, 0]
+
+    d0_std, z0_std, Theta_std = np.sqrt(
+        np.maximum(np.diag(parameter_covariance), 0)
+    )
+
+    m2_factor = np.pi / (4 * lambda0)
+    M2 = m2_factor * d0 * Theta
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        zR = d0 / Theta if Theta != 0 else np.inf
+    if not np.isfinite(zR):
+        zR = np.inf
+
+    M2_std = 0
+    zR_std = 0
+    if Theta != 0 and d0 != 0:
+        dM2_dd0 = m2_factor * Theta
+        dM2_dTheta = m2_factor * d0
+        M2_variance = (
+            dM2_dd0**2 * parameter_covariance[0, 0]
+            + dM2_dTheta**2 * parameter_covariance[2, 2]
+            + 2
+            * dM2_dd0
+            * dM2_dTheta
+            * parameter_covariance[0, 2]
+        )
+        M2_std = np.sqrt(max(float(M2_variance), 0))
+
+        if np.isfinite(zR):
+            dzR_dd0 = 1 / Theta
+            dzR_dTheta = -d0 / Theta**2
+            zR_variance = (
+                dzR_dd0**2 * parameter_covariance[0, 0]
+                + dzR_dTheta**2 * parameter_covariance[2, 2]
+                + 2
+                * dzR_dd0
+                * dzR_dTheta
+                * parameter_covariance[0, 2]
+            )
+            zR_std = np.sqrt(max(float(zR_variance), 0))
+
+    params = np.array([d0, z0, Theta, M2, zR])
+    errors = np.array([d0_std, z0_std, Theta_std, M2_std, zR_std])
+    return params, errors
+
+
+def max_index_in_focal_zone(
+    z: npt.NDArray[np.floating], zone: npt.NDArray[np.floating]
+) -> int | None:
+    """Return index farthest from focus in inner zone."""
+    focal = np.where(zone == 1)[0]
+    if len(focal) == 0:
+        return None
+    return focal[np.argmax(z[focal])]
+
+
+def min_index_in_outer_zone(
+    z: npt.NDArray[np.floating], zone: npt.NDArray[np.floating]
+) -> int | None:
+    """Return index of measurement closest to focus in outer zone."""
+    outer = np.where(zone == 2)[0]
+    if len(outer) == 0:
+        return None
+    return outer[np.argmin(z[outer])]
+
+
+def M2_fit(
+    z: npt.NDArray[np.floating],
+    d: npt.NDArray[np.floating],
+    lambda0: float,
+    strict: bool = False,
+    z0: float | None = None,
+    d0: float | None = None,
+) -> tuple[
+    npt.NDArray[np.floating],
+    npt.NDArray[np.floating],
+    npt.NDArray[np.bool_],
+]:
+    """Return source-compatible beam parameters and the ISO used mask."""
+    fixed_z0 = z0
+    used = np.full_like(z, True, dtype=bool)
+    params, errors = basic_beam_fit(z, d, lambda0, z0=z0, d0=d0)
+    if not strict:
+        return params, errors, used
+
+    estimated_z0 = params[1]
+    zR = params[4]
+
+    zone = np.zeros_like(z)
+    for i, zz in enumerate(z):
+        if abs(zz - estimated_z0) <= 1.01 * zR:
+            zone[i] = 1
+        if 1.99 * zR <= abs(zz - estimated_z0):
+            zone[i] = 2
+
+    n_focal = np.sum(zone == 1)
+    n_outer = np.sum(zone == 2)
+
+    if n_focal + n_outer < 10 or n_focal < 4 or n_outer < 4:
+        warnings.warn(
+            "Invalid distribution of measurements for ISO 11146: "
+            "%d points within 1 Rayleigh distance, "
+            "%d points greater than 2 Rayleigh distances" % (n_focal, n_outer),
+            UserWarning,
+            stacklevel=2,
+        )
+        return params, errors, used
+
+    extra = n_outer - n_focal
+    if n_focal == 4:
+        extra = n_outer - 6
+    for _ in range(extra):
+        idx = min_index_in_outer_zone(abs(z - estimated_z0), zone)
+        if idx is None:
+            break
+        zone[idx] = 0
+
+    n_focal = np.sum(zone == 1)
+    n_outer = np.sum(zone == 2)
+
+    extra = n_focal - n_outer
+    if n_outer == 4:
+        extra = n_focal - 6
+    for _ in range(extra):
+        idx = max_index_in_focal_zone(abs(z - estimated_z0), zone)
+        if idx is None:
+            break
+        zone[idx] = 0
+
+    used = zone != 0
+    dd = d[used]
+    zz = z[used]
+    params, errors = basic_beam_fit(
+        zz, dd, lambda0, z0=fixed_z0, d0=d0
+    )
+    return params, errors, used
+
+
+def M2_string(
+    params: npt.NDArray[np.floating], errors: npt.NDArray[np.floating]
+) -> str:
+    """Return the source text for one set of beam measurements."""
+    d0, z0, Theta, M2, zR = params
+    d0_std, z0_std, Theta_std, M2_std, zR_std = errors
+    BPP, BPP_std = beam_parameter_product(Theta, d0, Theta_std, d0_std)
+
+    s = ""
+    s += "       M^2 = %.2f ± %.2f\n" % (M2, M2_std)
+    s += "\n"
+    s += "       d_0 = %.0f ± %.0f µm\n" % (d0 * 1e6, d0_std * 1e6)
+    s += "       w_0 = %.0f ± %.0f µm\n" % (
+        d0 / 2 * 1e6,
+        d0_std / 2 * 1e6,
+    )
+    s += "\n"
+    s += "       z_0 = %.0f ± %.0f mm\n" % (z0 * 1e3, z0_std * 1e3)
+    s += "       z_R = %.0f ± %.0f mm\n" % (zR * 1e3, zR_std * 1e3)
+    s += "\n"
+    s += "     Theta = %.2f ± %.2f mrad\n" % (
+        Theta * 1e3,
+        Theta_std * 1e3,
+    )
+    s += "\n"
+    s += "       BPP = %.2f ± %.2f mm mrad\n" % (
+        BPP * 1e6,
+        BPP_std * 1e6,
+    )
+    return s
+
+
+def _M2_report(
+    z: npt.NDArray[np.floating],
+    d: npt.NDArray[np.floating],
+    lambda0: float,
+    f: float | None = None,
+    strict: bool = False,
+    z0: float | None = None,
+    d0: float | None = None,
+) -> str:
+    """Return the source report for one beam-diameter axis."""
+    params, errors, _ = M2_fit(z, d, lambda0, strict, z0=z0, d0=d0)
+
+    if f is None:
+        s = "Beam propagation parameters\n"
+        s += M2_string(params, errors)
+        return s
+
+    s = "Beam propagation parameters for the focused beam\n"
+    s += M2_string(params, errors)
+    o_params, o_errors = artificial_to_original(params, errors, f)
+    s += "\nBeam propagation parameters for the laser beam\n"
+    s += M2_string(o_params, o_errors)
+    return s
+
+
+def M2_report(
+    z: npt.NDArray[np.floating],
+    d_major: npt.NDArray[np.floating],
+    lambda0: float,
+    d_minor: npt.NDArray[np.floating] | None = None,
+    f: float | None = None,
+    strict: bool = False,
+    z0: float | None = None,
+    d0: float | None = None,
+) -> str:
+    """Return the source report for one or two beam-diameter axes."""
+    if d_minor is None:
+        s = _M2_report(
+            z, d_major, lambda0, f=f, strict=strict, z0=z0, d0=d0
+        )
+        return s
+
+    px, ex, _ = M2_fit(
+        z, d_major, lambda0, strict=strict, z0=z0, d0=d0
+    )
+    py, ey, _ = M2_fit(
+        z, d_minor, lambda0, strict=strict, z0=z0, d0=d0
+    )
+
+    def _stats(params_x, errors_x, params_y, errors_y):
+        d0x_, z0x_, Thetax_, M2x_, zRx_ = params_x
+        d0x_std_, z0x_std_, Thetax_std_, M2x_std_, zRx_std_ = errors_x
+        d0y_, z0y_, Thetay_, M2y_, zRy_ = params_y
+        d0y_std_, z0y_std_, Thetay_std_, M2y_std_, zRy_std_ = errors_y
+
+        z0_ = (z0x_ + z0y_) / 2
+        z0_std_ = np.sqrt(z0x_std_**2 + z0y_std_**2) / 2
+        d0_ = (d0x_ + d0y_) / 2
+        d0_std_ = np.sqrt(d0x_std_**2 + d0y_std_**2) / 2
+        zR_ = (zRx_ + zRy_) / 2
+        zR_std_ = np.sqrt(zRx_std_**2 + zRy_std_**2) / 2
+        Theta_ = (Thetax_ + Thetay_) / 2
+        Theta_std_ = np.sqrt(Thetax_std_**2 + Thetay_std_**2) / 2
+        M2_ = np.sqrt(M2x_ * M2y_)
+        if M2x_ != 0 and M2y_ != 0 and np.isfinite(M2_):
+            M2_std_ = abs(M2_) / 2 * np.sqrt(
+                (M2x_std_ / M2x_) ** 2 + (M2y_std_ / M2y_) ** 2
+            )
+        else:
+            M2_std_ = 0
+
+        BPP_, BPP_std_ = beam_parameter_product(
+            Theta_, d0_, Theta_std_, d0_std_
+        )
+        BPPx_, BPPx_std_ = beam_parameter_product(
+            Thetax_, d0x_, Thetax_std_, d0x_std_
+        )
+        BPPy_, BPPy_std_ = beam_parameter_product(
+            Thetay_, d0y_, Thetay_std_, d0y_std_
+        )
+
+        return {
+            "d0": d0_,
+            "z0": z0_,
+            "Theta": Theta_,
+            "M2": M2_,
+            "zR": zR_,
+            "d0_std": d0_std_,
+            "z0_std": z0_std_,
+            "Theta_std": Theta_std_,
+            "M2_std": M2_std_,
+            "zR_std": zR_std_,
+            "d0x": d0x_,
+            "z0x": z0x_,
+            "Thetax": Thetax_,
+            "M2x": M2x_,
+            "zRx": zRx_,
+            "d0x_std": d0x_std_,
+            "z0x_std": z0x_std_,
+            "Thetax_std": Thetax_std_,
+            "M2x_std": M2x_std_,
+            "zRx_std": zRx_std_,
+            "d0y": d0y_,
+            "z0y": z0y_,
+            "Thetay": Thetay_,
+            "M2y": M2y_,
+            "zRy": zRy_,
+            "d0y_std": d0y_std_,
+            "z0y_std": z0y_std_,
+            "Thetay_std": Thetay_std_,
+            "M2y_std": M2y_std_,
+            "zRy_std": zRy_std_,
+            "BPP": BPP_,
+            "BPP_std": BPP_std_,
+            "BPPx": BPPx_,
+            "BPPx_std": BPPx_std_,
+            "BPPy": BPPy_,
+            "BPPy_std": BPPy_std_,
+        }
+
+    def _format_stats(tag, svals):
+        s = ""
+        s += "Beam Propagation Ratio%s\n" % tag
+        s += "        M2 = %.2f ± %.2f\n" % (
+            svals["M2"],
+            svals["M2_std"],
+        )
+        s += "       M2x = %.2f ± %.2f\n" % (
+            svals["M2x"],
+            svals["M2x_std"],
+        )
+        s += "       M2y = %.2f ± %.2f\n" % (
+            svals["M2y"],
+            svals["M2y_std"],
+        )
+
+        s += "Beam waist diameter%s\n" % tag
+        s += "        d0 = %.0f ± %.0f µm\n" % (
+            svals["d0"] * 1e6,
+            svals["d0_std"] * 1e6,
+        )
+        s += "       d0x = %.0f ± %.0f µm\n" % (
+            svals["d0x"] * 1e6,
+            svals["d0x_std"] * 1e6,
+        )
+        s += "       d0y = %.0f ± %.0f µm\n" % (
+            svals["d0y"] * 1e6,
+            svals["d0y_std"] * 1e6,
+        )
+
+        s += "Beam waist location%s\n" % tag
+        s += "        z0 = %.0f ± %.0f mm\n" % (
+            svals["z0"] * 1e3,
+            svals["z0_std"] * 1e3,
+        )
+        s += "       z0x = %.0f ± %.0f mm\n" % (
+            svals["z0x"] * 1e3,
+            svals["z0x_std"] * 1e3,
+        )
+        s += "       z0y = %.0f ± %.0f mm\n" % (
+            svals["z0y"] * 1e3,
+            svals["z0y_std"] * 1e3,
+        )
+
+        s += "Rayleigh Length%s\n" % tag
+        s += "        zR = %.0f ± %.0f mm\n" % (
+            svals["zR"] * 1e3,
+            svals["zR_std"] * 1e3,
+        )
+        s += "       zRx = %.0f ± %.0f mm\n" % (
+            svals["zRx"] * 1e3,
+            svals["zRx_std"] * 1e3,
+        )
+        s += "       zRy = %.0f ± %.0f mm\n" % (
+            svals["zRy"] * 1e3,
+            svals["zRy_std"] * 1e3,
+        )
+
+        s += "Divergence Angle%s\n" % tag
+        s += "     theta = %.2f ± %.2f milliradians\n" % (
+            svals["Theta"] * 1e3,
+            svals["Theta_std"] * 1e3,
+        )
+        s += "   theta_x = %.2f ± %.2f milliradians\n" % (
+            svals["Thetax"] * 1e3,
+            svals["Thetax_std"] * 1e3,
+        )
+        s += "   theta_y = %.2f ± %.2f milliradians\n" % (
+            svals["Thetay"] * 1e3,
+            svals["Thetay_std"] * 1e3,
+        )
+
+        s += "Beam parameter product%s\n" % tag
+        s += "       BPP = %.2f ± %.2f mm * mrad\n" % (
+            svals["BPP"] * 1e6,
+            svals["BPP_std"] * 1e6,
+        )
+        s += "     BPP_x = %.2f ± %.2f mm * mrad\n" % (
+            svals["BPPx"] * 1e6,
+            svals["BPPx_std"] * 1e6,
+        )
+        s += "     BPP_y = %.2f ± %.2f mm * mrad\n" % (
+            svals["BPPy"] * 1e6,
+            svals["BPPy_std"] * 1e6,
+        )
+        return s
+
+    tag = ""
+    if f is not None:
+        tag = " of the focused beam"
+
+    focused = _stats(px, ex, py, ey)
+    s = "=" * 60 + "\n"
+    s += "Beam propagation parameters derived from hyperbolic fit\n"
+    s += "=" * 60 + "\n"
+    s += _format_stats(tag, focused)
+    if f is None:
+        return s
+
+    opx, oex = artificial_to_original(px, ex, f)
+    opy, oey = artificial_to_original(py, ey, f)
+    original = _stats(opx, oex, opy, oey)
+    s += "\n" + "=" * 60 + "\n"
+    s += _format_stats(" of the laser beam", original)
+    return s
